@@ -1,101 +1,126 @@
 from connection import connection
 
-async def create_tables():
-    con = await connection()
+WORDS = [
+    ("apple", "яблоко"), ("house", "дом"), ("water", "вода"), ("book", "книга"),
+    ("dog", "собака"), ("cat", "кошка"), ("tree", "дерево"), ("sun", "солнце"),
+    ("school", "школа"), ("friend", "друг"), ("window", "окно"), ("table", "стол"),
+    ("city", "город"), ("river", "река"), ("bread", "хлеб"), ("milk", "молоко"),
+    ("car", "машина"), ("flower", "цветок"), ("night", "ночь"), ("road", "дорога")
+]
+
+async def get_user(telegram_id):
     try:
-        await con.execute("""
-            create table if not exists users (
-                telegram_id BIGINT PRIMARY KEY,
-                username VARCHAR(50),
-                correct_answers INT NOT NULL DEFAULT 0,
-                wrong_answers INT NOT NULL DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
-            create table if not exists words (
-                id SERIAL PRIMARY KEY,
-                english VARCHAR(100) NOT NULL UNIQUE,
-                translation VARCHAR(100) NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS progress (
-                user_id BIGINT REFERENCES users(telegram_id) ON DELETE CASCADE,
-                word_id INT REFERENCES words(id) ON DELETE CASCADE,
-                weight INT NOT NULL DEFAULT 3,
-                PRIMARY KEY (user_id, word_id)
-            );
-
-            INSERT INTO words (english, translation) VALUES
-                ('apple', 'яблоко'), ('river', 'река'), ('window', 'окно'),
-                ('bread', 'хлеб'), ('fish', 'рыба'), ('road', 'дорога')
-            ON CONFLICT (english) DO NOTHING;
-        """)
-    finally:
-        await con.close()
-
-async def register_user(user_id, username):
-    con = await connection()
-    try:
-        await con.execute("""
-            INSERT INTO users (telegram_id, username) VALUES ($1, $2)
-            ON CONFLICT (telegram_id) DO UPDATE SET username = $2
-        """, user_id, username)
-    finally:
-        await con.close()
-
-async def get_quiz(user_id):
-    con = await connection()
-    try:
-        word = await con.fetchrow("""
-            SELECT w.id, w.english, w.translation
-            FROM words w
-            LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = $1
-            ORDER BY -ln(1.0 - random()) / COALESCE(p.weight, 3)
-            LIMIT 1
-        """, user_id)
-        if word is None:
-            return None, []
-
-        wrong = await con.fetch("""
-            SELECT id, translation FROM words
-            WHERE id <> $1 ORDER BY random() LIMIT 3
-        """, word["id"])
-        return word, [word, *wrong]
-    finally:
-        await con.close()
-
-async def save_answer(user_id, username, word_id, correct):
-    change = -1 if correct else 3
-    con = await connection()
-    try:
-        async with con.transaction():
-            await con.execute("""
-                INSERT INTO users (telegram_id, username, correct_answers, wrong_answers)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (telegram_id) DO UPDATE SET
-                    correct_answers = users.correct_answers + $3,
-                    wrong_answers = users.wrong_answers + $4
-            """, user_id, username, int(correct), int(not correct))
-
-            await con.execute("""
-                INSERT INTO progress (user_id, word_id, weight)
-                VALUES ($1, $2, 3 + $3::int)
-                ON CONFLICT (user_id, word_id) DO UPDATE SET
-                    weight = LEAST(15, GREATEST(1, progress.weight + $3::int))
-            """, user_id, word_id, change)
-
-        return await con.fetchrow(
-            "SELECT english, translation FROM words WHERE id = $1", word_id
+        con = await connection()
+        get_user = await con.fetchrow(
+            """
+            select * from users
+            where telegram_id = $1
+            """, str(telegram_id)
         )
+        return get_user
+    except Exception as error:
+            print (f"Error during getting user {error}")
+
+async def add_user(telegram_id, username, full_name):
+    con = await connection()
+    try:
+        await con.execute(
+            """
+            insert into users(username, full_name, telegram_id)
+            values ($1, $2, $3)
+            """,
+            username, full_name, str(telegram_id)
+        )
+        return True
+    except Exception as error:
+        print(f"Error during adding user {error}")
+        return False
     finally:
         await con.close()
 
-async def get_stats(user_id):
-    con = await connection()
+async def execute(query, *args):
     try:
-        return await con.fetchrow(
-            "SELECT correct_answers, wrong_answers FROM users WHERE telegram_id = $1",
-            user_id
-        )
+        con = await connection()
+        await con.execute(query, *args)
+        return True
+    except Exception as error:
+        print(f"Error: {error}")
+        return False
     finally:
         await con.close()
+
+
+async def fetch(query, *args):
+    try:
+        con = await connection()
+        return await con.fetch(query, *args)
+    except Exception as error:
+        print(f"Error: {error}")
+        return []
+    finally:
+        await con.close()
+
+
+async def create_table():
+    await execute("""
+    create table if not exists users(
+        telegram_id varchar(100) primary key,
+        username varchar(100),
+        full_name varchar(150),
+        score int default 0
+    );
+    create table if not exists words(
+        id serial primary key,
+        english varchar(100) unique,
+        russian varchar(100)
+    );
+    create table if not exists user_words(
+        telegram_id varchar(100) references users(telegram_id),
+        word_id int references words(id),
+        correct int default 0,
+        primary key (telegram_id, word_id)
+    );
+    """)
+    for english, russian in WORDS:
+        await execute(
+            "insert into words(english, russian) values ($1, $2) on conflict (english) do nothing",
+            english, russian
+        )
+
+
+async def get_user(telegram_id):
+    return await fetch("select * from users where telegram_id = $1", str(telegram_id))
+
+
+async def add_user(telegram_id, username, full_name):
+    return await execute(
+        "insert into users(telegram_id, username, full_name) values ($1, $2, $3)",
+        str(telegram_id), username, full_name
+    )
+
+
+# все слова и сколько раз пользователь ответил на каждое правильно
+async def get_words(telegram_id):
+    return await fetch("""
+        select words.id, words.english, words.russian,
+               coalesce(user_words.correct, 0) as correct
+        from words
+        left join user_words
+            on user_words.word_id = words.id and user_words.telegram_id = $1
+    """, str(telegram_id))
+
+
+async def right_answer(telegram_id, word_id):
+    await execute("""
+        insert into user_words(telegram_id, word_id, correct) values ($1, $2, 1)
+        on conflict (telegram_id, word_id)
+        do update set correct = user_words.correct + 1
+    """, str(telegram_id), word_id)
+    await execute("update users set score = score + 10 where telegram_id = $1", str(telegram_id))
+
+
+async def wrong_answer(telegram_id, word_id):
+    await execute(
+        "update user_words set correct = greatest(correct - 1, 0) where telegram_id = $1 and word_id = $2",
+        str(telegram_id), word_id
+    )
